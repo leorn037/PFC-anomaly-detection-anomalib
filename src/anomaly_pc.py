@@ -121,7 +121,6 @@ def main():
         model = train_and_evaluate(config, model, datamodule)
         
         # 5. Envio do modelo para Raspberry se configurado
-        #TODO: Usar modelo openvino para inferencia na rasp
         send_trained_model(config, sock)
         
         # 6. Inferência/Visualização
@@ -133,15 +132,10 @@ def main():
         print(f"{Colors.YELLOW}Interrompido pelo usuário.{Colors.RESET}")
     except Exception as e:
         print(f"[{Colors.RED}CRÍTICO{Colors.RESET}] Erro: {e}")
-        import traceback; traceback.print_exc()   #!# NOVO: temporário
     finally:
         if sock:
             sock.close()
             print(f"[{Colors.CYAN}Conexão fechada.{Colors.RESET}]")
-
-
-# TODO: send_model_to_pi(): websocket e sincronização
-# TODO: receive_and_process_data(): websocket
 
 if __name__ == "__main__":
 

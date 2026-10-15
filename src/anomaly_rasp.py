@@ -164,9 +164,8 @@ def main(camera):
         cleanup_gpio()
         print("Pipeline finalizado.")
 
-# TODO: receive_model_from_pc(): websocket e sincronização
+
 # TODO: live_inference_rasp(): anomaly_output e websocket
-# TODO: Modo offline na rasp após o novo modelo
 
 if __name__ == "__main__":
     print(f"{Colors.BLUE}Bibliotecas importadas em {time.time()-init_time:.2f} segundos.{Colors.RESET}")

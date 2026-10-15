@@ -118,6 +118,16 @@ def live_inference_rasp_lite(config, camera, model_xml_path, conn, anomaly_outpu
 
             # 4. Lógica de Atuação GPIO e Logs de Decisão
             if is_anomaly:
+                if move_output: move_output.off()  # Para o robô
+                
+                # Se for acionar o pino físico de anomalia aqui:
+                if anomaly_output:
+                    anomaly_output.on()
+                    time.sleep(0.2) # Mantém o sinal HIGH por 200ms para a ESP registrar com certeza
+                    anomaly_output.off()
+                
+                status_str = "ANOMALIA"
+
                 if move_output: move_output.off()   #!# só PARA o robô — nada de atuador ainda
                 status_str = "ANOMALIA"
                 # TODO: acionar o maçarico de verdade aqui quando o pipeline
@@ -140,7 +150,7 @@ def live_inference_rasp_lite(config, camera, model_xml_path, conn, anomaly_outpu
             combined_frame = np.hstack((frame_processed, anomaly_map_colored))
 
             # Print mais limpo para frames normais para não inundar o terminal
-            print(f"[{Colors.CYAN}INF{Colors.RESET}] Frame {inference_count:04d} | Score: {pred_score:.4f} | Inf: {t_inf_duration:.4f}s | Status: []")
+            print(f"[{Colors.CYAN}INF{Colors.RESET}] Frame {inference_count:04d} | Score: {pred_score:.4f} | Inf: {t_inf_duration:.4f}s | Status: {status_str}")
 
             # 6. Envio TCP usando a sua função pronta!
             if conn:
@@ -151,7 +161,6 @@ def live_inference_rasp_lite(config, camera, model_xml_path, conn, anomaly_outpu
                     print(f"[{Colors.RED}TCP-ERRO{Colors.RESET}] Falha ao enviar frame: {net_err}")
                     break
             inference_count += 1
-            print(f"[INF] Frame {inference_count:04d} | Score: {pred_score:.4f} | Status: {status_str}")
 
     except KeyboardInterrupt:
         print(f"\n{Colors.YELLOW}Interrompido pelo usuário.{Colors.RESET}")

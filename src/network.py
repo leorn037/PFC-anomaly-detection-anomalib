@@ -397,9 +397,11 @@ def live_inference_rasp_to_pc(picam2, conn, image_size, anomaly_output = None, m
                     status = f"{Colors.RED}ANOMALIA DETECTADA!{Colors.RESET}"
                     
                     if anomaly_output:
-                        anomaly_output.on() # Define o pino para HIGH (3.3V)
-                        anomaly_output.off()
+                        anomaly_output.on()   # Liga
+                        time.sleep(0.2)       # <--- ADICIONE ESTE PEQUENO SLEEP (Dá tempo hábil para a ESP ler)
+                        anomaly_output.off()  # Desliga
                         print(f"[{Colors.RED}GPIO{Colors.RESET}] Sinal HIGH (ANOMALIA) enviado para o pino GPIO {anomaly_output.pin.number}.")
+                        
                     else:
                         print(f"[{Colors.YELLOW}GPIO{Colors.RESET}] Aviso: Sinal não enviado (Inicialização do pino falhou).")
                 elif response_bytes == b'N':
