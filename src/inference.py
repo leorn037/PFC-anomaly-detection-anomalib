@@ -6,7 +6,7 @@ import time
 from utils import Colors
 import cv2
 from anomalib.deploy import OpenVINOInferencer
-from openvino.runtime import CompiledModel
+from cabo_tracker import CaboTracker
 
 ANOMALY_SCORE = 1.0
 
@@ -230,12 +230,24 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
     import threading
     import queue
 
+    def recv_all(s, n):
+        data = bytearray()
+        while len(data) < n:
+            packet = s.recv(n - len(data))
+            if not packet:
+                return None
+            data.extend(packet)
+        return bytes(data)
+
     # --- Configuração de Consenso ---
-    CONSECUTIVE_ANOMALY_LIMIT = 1 # Limite de flags seguidas
+    CONSECUTIVE_ANOMALY_LIMIT = 10000 #20 # Limite de flags seguidas
     anomaly_streak = 0            # Contador de flags consecutivas
     inference_count = 0
 
     image_size = config["image_size"]
+
+    # Inicializa o CaboTracker com crop de 640px para estabilidade de streaming/tracking
+    tracker = CaboTracker(crop_output_size=640)
 
     # CONFIGURAÇÃO DA THREAD para o salvamento das imagens não atrasar a execução 
     # Cria a fila. 'maxsize=0' significa tamanho infinito (cuidado com memória RAM)
@@ -275,15 +287,12 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
     current_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     # 2. Cria o caminho para a nova pasta de inferência
     inference_dir = Path("inference_results") / f"inference_{current_timestamp}"
-    # 3. Cria o diretório (se ele não existir)
-    os.makedirs(inference_dir, exist_ok=True)
-    print(f"[{Colors.GREEN}Diretório de Salvamento{Colors.RESET}] Criando pasta para resultados de inferência: {inference_dir}")
 
     # 3. Cria o diretório (se ele não existir)
     os.makedirs(inference_dir, exist_ok=True)
     print(f"[{Colors.GREEN}Diretório de Salvamento{Colors.RESET}] Criando pasta para resultados de inferência: {inference_dir}")
 
-    # NOVO: Inicializa o Log CSV
+    # Inicializa o Log CSV
     log_csv_path = inference_dir / "metricas_deteccao.csv"
     import csv
     with open(log_csv_path, mode='w', newline='') as csv_file:
@@ -302,57 +311,55 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
         print(f"[{Colors.RED}Erro{Colors.RESET}] Conexão de rede não estabelecida. Abortando coleta.")
         return
 
-    command = "M"
-    ack_received = False
-    while not ack_received:
-        try:
-            print(f"[{Colors.CYAN}SYNC-PC{Colors.RESET}] Enviando comando '{command}' para a Pi...")
-            sock.sendall(command.encode('utf-8'))
-            
-            sock.settimeout(None) # Timeout para a resposta ACK
-            response = sock.recv(4).decode().strip()
-            
-            if response == "ACK":
-                print(f"[{Colors.GREEN}SYNC{Colors.RESET}] Confirmação (ACK) recebida. Comando '{command}' concluído.")
-                ack_received = True
-            else:
-                print(f"[{Colors.YELLOW}SYNC{Colors.RESET}] Resposta inválida da Pi: {response}. ")
-                time.sleep(3)
+    sock.settimeout(0.5)
+    t_limite = time.time() + 3.0
+    try:
+        while time.time() < t_limite:
+            if not sock.recv(65536):
+                raise ConnectionError("Conexao encerrada pela ESP")
+    except socket.timeout:
+        pass                        # 0,5 s sem chegar nada: o socket esta limpo
 
-        except (ConnectionRefusedError, socket.timeout) as e:
-            print(f"[{Colors.RED}SYNC-PC{Colors.RESET}] Falha na conexão ao sincronizar 'M': {e}")
-        except Exception as e:
-            print(f"{Colors.RED}Erro inesperado: {e}{Colors.RESET}")
-            import traceback; traceback.print_exc()   
-            raise e
+    print(f"[{Colors.CYAN}SYNC-PC{Colors.RESET}] Enviando comando 'M' para a Pi...")
+    sock.settimeout(10.0)
+    sock.sendall(b'M')
+    response = recv_all(sock, 3)
+    if response is None:
+        raise ConnectionError("Conexão encerrada antes do ACK do comando 'M'")
+    if response != b'ACK':
+        raise ConnectionError(f"ACK inválido para o comando 'M': {response!r}")
+    print(f"[{Colors.GREEN}SYNC{Colors.RESET}] Confirmação (ACK) recebida. Comando 'M' concluído.")
+    sock.settimeout(3.0) # Evita travamento eterno se o Wi-Fi da P4 cair
         
     # Loop principal de inferência
     decision_buffer = None
     try:    
         while True:
-            start_time = time.time()
             # 1. Recebe o tamanho da imagem
-            image_size_data = sock.recv(4)
+            t_inicio = time.perf_counter()
+            image_size_data = recv_all(sock, 4)
             if not image_size_data: 
                 print(f"[{Colors.YELLOW}Inferência{Colors.RESET}] Pi encerrou o stream.")
                 break
             message_size = struct.unpack("!I", image_size_data)[0]
             
             # 2. Recebe a imagem completa
-            image_data = b''
-            while len(image_data) < message_size:
-                packet = sock.recv(min(message_size - len(image_data), 4096))
-                if not packet: break
-                image_data += packet
-            
-            if not image_data: break
-            
+            image_data = recv_all(sock, message_size)
+            if not image_data:
+                break
+
+
             # Transforma os bytes crus da rede diretamente em um array numpy
             np_arr = np.frombuffer(image_data, dtype=np.uint8)
             # Decodifica o JPEG para Matriz de Imagem (BGR)
             decoded_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
+            # 3. Aplica o CaboTracker para estabilização/crop do cabo
+            #decoded_image = tracker.track(decoded_image)
+
             # 4. Executa a inferência
+            t_recepcao = time.perf_counter()
+
             original_img_pil = Image.fromarray(cv2.cvtColor(decoded_image, cv2.COLOR_BGR2RGB))
             _, anomaly_map, pred_score, pred_mask = predict_image(model, original_img_pil, transform_for_model, image_size)
             
@@ -361,10 +368,13 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
             # is_anomaly = check_for_anomaly_by_area(pred_mask, 100, threshold)
 
             # LÓGICA DE DECISÃO E RESPOSTA
+            t_inf = time.perf_counter() 
             response = b'N'
+
             # CASO 1: O humano apertou algo no frame anterior?
             if decision_buffer == 'A':
                 response = b'A' # Trava total
+                anomaly_streak = 0
                 decision_buffer = None
                 print(f"[{Colors.RED}Operador{Colors.RESET}] Anomalia CONFIRMADA.")
             elif decision_buffer == 'N':
@@ -374,17 +384,23 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
                 print(f"[{Colors.YELLOW}Operador{Colors.RESET}] Anomalia REJEITADA (Falso Positivo).")
             else:
                 # --- Lógica de Consenso ---
+                # 2. Autonomia por consenso longo: se atingir o limite, confirma sozinho com 'A'
                 if is_anomaly:
                     anomaly_streak += 1
+                    print(f"[{Colors.YELLOW}Alerta{Colors.RESET}] Anomalia detectada. Streak: {anomaly_streak}/{CONSECUTIVE_ANOMALY_LIMIT}")
                     if anomaly_streak >= CONSECUTIVE_ANOMALY_LIMIT:
-                        response = b'P'
-                        print("Pausa para confirmação")
+                        response = b'A' # Atingiu o limite, confirma anomalia sozinho para acionar a queima/atuação
+                        anomaly_streak = 0
+                        print(f"[{Colors.RED}Automático{Colors.RESET}] Limite de {CONSECUTIVE_ANOMALY_LIMIT} frames atingido. Anomalia CONFIRMADA automaticamente (Enviando 'A').")
+                    else:
+                        response = b'P' # Qualquer anomalia antes disso já pausa o robô imediatamente
+                        print(f"[{Colors.CYAN}Automático{Colors.RESET}] Anomalia pontual detectada. Robô PAUSADO ('P').")
                 else:
-                    anomaly_streak = 0 # Reseta a contagem se for um frame normal
+                    anomaly_streak = 0
+                    response = b'N'
 
             # Envio imediato da resposta
             sock.sendall(response)
-            t2 = time.time() - start_time
 
             # Pós-processamento para visualização com OpenCV:
             anomaly_map_normalized = (anomaly_map * 255).astype(np.uint8)
@@ -401,7 +417,7 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
             # Salva os dados no CSV a cada frame
             with open(log_csv_path, mode='a', newline='') as csv_file:
                 writer = csv.writer(csv_file, delimiter=';')
-                writer.writerow([inference_count, timestamp, round(pred_score, 4), round(t2, 4), response.decode()])
+                writer.writerow([inference_count, timestamp, round(pred_score, 4), round(t_inf-t_recepcao, 4), response.decode()])
             # Salva as imagens
             fname_original = str(inference_dir / f"{inference_count:04d}_{timestamp}_original.jpg")
             fname_map = str(inference_dir / f"{inference_count:04d}_{timestamp}_anomaly_map_{pred_score:.4f}.jpg")
@@ -428,9 +444,8 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
             # Desenha status na tela
             color = (0,0,255) if response in [b'P', b'A'] else (0,255,0)
             text = f"Score: {pred_score:.4f}"
-            cv2.putText(combined_frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
-            # Adiciona o score na imagem original para display
-            cv2.putText(cv2.cvtColor(decoded_image, cv2.COLOR_BGR2RGB), text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+            cv2.putText(combined_frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)             # Adiciona o score na imagem original para display
+
 
             if response == b'P':
                 cv2.putText(combined_frame, "ANOMALIA - Confirmar (Y/N)?", (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 0, 0), 2)
@@ -445,15 +460,17 @@ def serve_inference_to_pi(model, config, sock, threshold=0.9):
                 sock.sendall(b'Q')
                 print(f"{Colors.YELLOW}Saindo da inferência em tempo real.{Colors.RESET}")
                 break
-            elif response in [b'P', b'A']:
+            elif anomaly_streak > 0 or response in [b'P', b'A']:
                 # Se apertar tecla, armazena para o PRÓXIMO loop
                 if key == ord('y'):
                     decision_buffer = 'A'
                 elif key == ord('n'):
                     decision_buffer = 'N'
 
+            t_final = time.perf_counter()
+
             is_anomaly = response in [b'P', b'A']
-            print(f"[{time.time() - start_time:.2f}s (Inf.:{t2:.2f}s)]Score: {pred_score:.4f}, Anomalia: {is_anomaly}. Enviando flag...")
+            print(f"[{t_final - t_inicio:.2f}s (Inf.:{t_inf-t_recepcao:.3f}s | Rede: {t_recepcao-t_inicio:.2f} | Visual: {t_final-t_inf:.2f})] Score: {pred_score:.4f}, Anomalia: {is_anomaly}. Enviando flag...")
 
     except socket.timeout:
         print(f"[{Colors.YELLOW}Inferência{Colors.RESET}] Timeout. A Pi parou de enviar frames.")

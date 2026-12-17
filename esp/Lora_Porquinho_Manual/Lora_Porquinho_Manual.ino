@@ -44,15 +44,23 @@ bool lora_idle = true;
 
 int PWM = 0, pwm = 0;
 bool emergency_stop = false;
+volatile bool recuarEmergencia = false;
 
 #define RPI_PIN_ANOMALIA 6  //
 #define RPI_PIN_PAUSA 7     //
 
-// Define a velocidade padrão para a inspeção (ajuste conforme necessário)
-#define VELOCIDADE_INSPECAO 75  // Valor de PWM (0-255)
-#define TEMPO_MOVER_MACARICO 2000
 
-#define COMPENSACAO_ATRASO_MS 500 // Tempo em ms para o robô recuar e alinhar o maçarico
+#define CONFIRMA_ANOMALIA_MS 10 // A P4 manda pulso de 100 ms.
+
+#define VELOCIDADE_INSPECAO 75  // Valor de PWM (0-255) Define a velocidade padrão para a inspeção (ajuste conforme necessário)
+#define VELOCIDADE_QUEIMA 75    // PWM mais baixo para garantir o derretimento seguro
+
+// Tempos para a lógica de recuar X, avançar Z (X+Y) e recuar Z
+unsigned long TEMPO_RECUO_MS = 1000;    // Fase 1: Recuar X
+unsigned long TEMPO_AVANCO_MS = 3000;   // Fase 2: Avançar Z (X + Y)
+unsigned long TEMPO_RETORNO_MS = 3000;  // Fase 3: Recuar Z para voltar
+
+#define TEMPO_MOVER_MACARICO 2000
 
 enum ModoOperacao {
   MANUAL,
@@ -71,13 +79,12 @@ EstadoQueima estadoQueimaAtual = OCIOSO;
 
 // Variáveis de parâmetro para a rotina de queima (podem ser alteradas via LoRa/config)
 int V_VELOCIDADE_PWM = 75;          // Velocidade Constante (V) para a queima (0-255)
-unsigned long X_DURACAO_MS = 2000;  // Duração base do movimento (X) em milissegundos
 
 // Variáveis de tempo
 unsigned long tempoInicioRotina = 0;
 
 // Quantas vezes a rotina vai repetir?
-int NUM_CICLOS_QUEIMA = 1;  
+int NUM_CICLOS_QUEIMA = 2;  
 int contadorCiclos = 0;     // Variável interna para contar
 
 // --- Variáveis do Watchdog Failsafe ---
@@ -106,6 +113,20 @@ PacoteComando pacote; // Cria a variável global para receber os dados
 
 
 // --- Funções Auxiliares de Controle ---
+bool esperaComRadio(unsigned long ms) {
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    if (lora_idle) {
+      lora_idle = false;
+      Radio.Rx(0);
+    }
+    Radio.IrqProcess();
+    if (emergency_stop) return false;
+    delay(1);
+  }
+  return true;
+}
+
 
 void lerSerialBinario() {
   // 1. Verifica se há pelo menos 4 bytes (tamanho da struct) no buffer
@@ -133,6 +154,10 @@ void lerSerialBinario() {
         Serial.println("CMD BIN: EMERGENCIA");
         emergency_stop = true;
         estadoQueimaAtual = OCIOSO; // Reseta máquina de estados
+        contadorCiclos = 0;            
+        anomaliaDetectada = false;     
+        velocidadeAtual = 0;
+        velocidadeAlvo = 0;
         
         // Para motores imediatamente
         analogWrite(MOTOR_RECUO, 0);
@@ -149,6 +174,10 @@ void lerSerialBinario() {
       case 'l':
         Serial.println("CMD BIN: LIBERADO");
         emergency_stop = false;
+        anomaliaDetectada = false;
+
+        velocidadeAtual = 0;
+        velocidadeAlvo = 0;
         
         analogWrite(ATUADOR_AVANCO, 0);
         analogWrite(ATUADOR_RECUO, 255);
@@ -163,6 +192,7 @@ void lerSerialBinario() {
       case 'a':
         Serial.println("CMD BIN: MODO SEMI-AUTO");
         modoAtual = SEMI_AUTOMATICO;
+        anomaliaDetectada = false;
         pararTodosMotoresAtuadores();
         break;
 
@@ -171,6 +201,7 @@ void lerSerialBinario() {
       case 'm':
         Serial.println("CMD BIN: MODO MANUAL");
         modoAtual = MANUAL;
+        anomaliaDetectada = false;
         pararTodosMotoresAtuadores();
         break;
 
@@ -193,9 +224,19 @@ void lerSerialBinario() {
   }
 }
 
+
+// Variável para controlar o tempo do último acionamento válido
+volatile unsigned long ultimoAcionamento = 0;
+const unsigned long DEBOUNCE_ANOMALIA = 100; // Ignora repetições em menos de 100ms
+
 // Função chamada IMEDIATAMENTE quando o pino da Rasp sobe (Rising)
 void IRAM_ATTR isrAnomalia() {
-  anomaliaDetectada = true;
+    unsigned long tempoAtual = millis();
+    // Só aceita o sinal se já tiver passado tempo suficiente desde o último (filtra ruído elétrico)
+    if (tempoAtual - ultimoAcionamento > DEBOUNCE_ANOMALIA) {
+        ultimoAcionamento = tempoAtual;
+        anomaliaDetectada = true;
+    }
 }
 
 void moverRobo(int alvo) {
@@ -257,6 +298,10 @@ void pararTodosMotoresAtuadores() {
 
   analogWrite(ATUADOR_AVANCO, 0);
   analogWrite(ATUADOR_RECUO, 0);
+  
+  // sincroniza o estado da rampa com o PWM real que acabamos de forçar
+  velocidadeAtual = 0;
+  velocidadeAlvo = 0;
 }
 
 void ativarMacarico(bool ligar) {
@@ -266,71 +311,77 @@ void ativarMacarico(bool ligar) {
     analogWrite(ATUADOR_AVANCO, 0);
     analogWrite(ATUADOR_RECUO, 255);  // Recua
 
-    delay(TEMPO_MOVER_MACARICO);
+    esperaComRadio(TEMPO_MOVER_MACARICO);
     analogWrite(ATUADOR_RECUO, 0);  // Para o atuador e mantém pressionado
   } else {
     // DESLIGA = AVANÇAR para soltar o botão
     Serial.println("Atuador: AVANÇANDO (Desligando Maçarico)");
     analogWrite(ATUADOR_RECUO, 0);
     analogWrite(ATUADOR_AVANCO, 255);
-    // Tempo necessário para o atuador soltar o botão
-    delay(TEMPO_MOVER_MACARICO);
+
+    esperaComRadio(TEMPO_MOVER_MACARICO);
     analogWrite(ATUADOR_AVANCO, 0);  // Para o atuador
   }
 }
 
 //ROTINA DE QUEIMA (NÃO-BLOQUEANTE)
 void gerenciarRotinaDeQueima() {
+  static unsigned long timerPrint = 0;
   unsigned long tempoDecorrido = millis() - tempoInicioRotina;
-  Serial.print("\r");
-  Serial.print(tempoDecorrido / 1000);
+
+  atualizarRampaMotores(); // <-- Garante que o motor realmente mova nas fases 1, 2 e 3
+
+  if (millis() - timerPrint > 500) {
+    timerPrint = millis();
+    Serial.print("\r");
+    Serial.print(tempoDecorrido / 1000);
+  }
+
   switch (estadoQueimaAtual) {
 
     case OCIOSO:
       break;  // Não faz nada. Espera o gatilho da RPi no loop().
 
-    case INICIO_RECUO:  // Fase 1: Avança por X segundos
-      moverRobo(-V_VELOCIDADE_PWM);
-      if (tempoDecorrido >= X_DURACAO_MS) {
-        tempoInicioRotina = millis();  // Reseta o cronômetro para a próxima fase
+    case INICIO_RECUO:  // Fase 1: Recuar lentamente
+      moverRobo(-VELOCIDADE_QUEIMA); 
+      if (tempoDecorrido >= TEMPO_RECUO_MS) {
+        tempoInicioRotina = millis();
         estadoQueimaAtual = AVANCO_ALVO;
-        Serial.println("Rotina Queima: FASE 2 -> AVANCO (2X).");
+        Serial.println("Queima FASE 2: Avançando sobre o detrito...");
       }
       break;
 
-    case AVANCO_ALVO:  // Fase 2: Recua por 2X segundos
-      moverRobo(V_VELOCIDADE_PWM);
-      // O tempo total desta fase é 2 * X_DURACAO_MS
-      if (tempoDecorrido >= (2 * X_DURACAO_MS)) {
-        tempoInicioRotina = millis();  // Reseta o cronômetro para a próxima fase
+    case AVANCO_ALVO:  // Fase 2: Avançar lentamente
+      moverRobo(VELOCIDADE_QUEIMA);  
+      if (tempoDecorrido >= TEMPO_AVANCO_MS) {
+        tempoInicioRotina = millis();
         estadoQueimaAtual = RECUO_RETORNO;
-        Serial.println("Rotina Queima: FASE 3 -> RECUO (X) Retorno.");
+        Serial.println("Queima FASE 3: Recuando para alinhar ...");
       }
       break;
 
-    case RECUO_RETORNO:  // Fase 3: Avança por X segundos para voltar à posição inicial
-      moverRobo(-V_VELOCIDADE_PWM);
-
-      if (tempoDecorrido >= X_DURACAO_MS) {
-        // Rotina de queima finalizada!
-        moverRobo(0);  // Para o robô
-
+    case RECUO_RETORNO:  // Fase 3: Recuar para retornar à posição inicial
+      moverRobo(-VELOCIDADE_QUEIMA);
+      if (tempoDecorrido >= TEMPO_RETORNO_MS) {
+        moverRobo(0);
         contadorCiclos++;
-        if (contadorCiclos < NUM_CICLOS_QUEIMA) {  // Se ainda não atingiu o número desejado, repete
+
+        if (contadorCiclos < NUM_CICLOS_QUEIMA) { // Se ainda não atingiu o número desejado, repete
           tempoInicioRotina = millis();
           estadoQueimaAtual = INICIO_RECUO;
-          Serial.println("Ciclo novo.");
+          Serial.println("Iniciando novo ciclo de queima...");
         } else {
-
-          ativarMacarico(false);  // Desliga o maçarico (com delay interno)
-
-          estadoQueimaAtual = OCIOSO;  // Volta ao estado inicial
-          Serial.println("Rotina Queima: FINALIZADA. Robô Parado.");
+          ativarMacarico(false);          // Desliga o maçarico
+          estadoQueimaAtual = OCIOSO;     // Retorna ao estado ocioso
+          contadorCiclos = 0;             
+          anomaliaDetectada = false;
+          Serial.println("Rotina de Queima CONCLUÍDA. Retornando à inspeção.");
         }
       }
       break;
   }
 }
+
 
 void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr);
 
@@ -386,6 +437,16 @@ void loop() {
     // O comando 'D' em OnRxDone já acionou o atuador e parou os motores.
     // Apenas garantimos que o estado de queima seja resetado.
     estadoQueimaAtual = OCIOSO;
+    contadorCiclos = 0;            // [MUDANCA] senão a próxima queima faria menos ciclos
+    anomaliaDetectada = false;
+
+    if (recuarEmergencia) {
+      recuarEmergencia = false;
+      analogWrite(ATUADOR_AVANCO, 255);
+      analogWrite(ATUADOR_RECUO, 0);
+      delay(1000);
+      analogWrite(ATUADOR_AVANCO, 0);
+    }
 
     // 2. Lógica Anti-Spam: Só printa se passou 1 segundo (1000ms)
     static unsigned long timerEmerg = 0; // 'static' memoriza o valor entre loops
@@ -400,6 +461,14 @@ void loop() {
     return;  // Não faz mais nada até a emergência ser liberada (comando 'C')
   }
 
+  // Saiu do semi-automático no meio da queima: aborta e desliga.
+  if (modoAtual != SEMI_AUTOMATICO && estadoQueimaAtual != OCIOSO) {
+    Serial.println("\nModo mudou durante a queima: abortando e desligando o maçarico.");
+    estadoQueimaAtual = OCIOSO;
+    contadorCiclos = 0;
+    pararTodosMotoresAtuadores();
+    ativarMacarico(false);
+  }
   //  --- Verificação do Watchdog (Failsafe) ---
   // Só aplica o watchdog se estivermos em modo MANUAL
   if (modoAtual == MANUAL && !emergency_stop) {
@@ -427,37 +496,40 @@ void loop() {
       return;
     } else {
       // Se não está queimando
-
+      bool anomaliaConfirmada = false;
       if (anomaliaDetectada) {
+        if (millis() - ultimoAcionamento < CONFIRMA_ANOMALIA_MS) return;  // ainda confirmando
         anomaliaDetectada = false; // Reseta a flag imediatamente
-        // ANOMALIA DETECTADA!
+
+        if (digitalRead(RPI_PIN_ANOMALIA) == HIGH) {
+          anomaliaConfirmada = true;
+        }
+      }
+
+      if (anomaliaConfirmada) {
         Serial.println("\nAnomalia detectada! Iniciando ciclo de queima.");
 
-        // COMPENSAÇÃO DE ATRASO
-        // Para o movimento de inspeção imediatamente
-        moverRobo(0);
-
-        // Recua o robô pelo tempo exato do delay da Rasp para centralizar na anomalia
-        // Se o robô avança com V_VELOCIDADE_PWM, recuamos com a mesma intensidade
-        moverRobo(-V_VELOCIDADE_PWM); 
-        delay(COMPENSACAO_ATRASO_MS); 
-        moverRobo(0);
-
+        pararTodosMotoresAtuadores(); // Para o movimento de inspeção imediatamente
       
         ativarMacarico(true);  // Liga o maçarico
+
+        if (emergency_stop) return;
+        if (modoAtual != SEMI_AUTOMATICO) {
+          ativarMacarico(false);
+          return;
+        }
 
         // 3. Inicializa a Máquina de Estados de Queima
         tempoInicioRotina = millis();
         estadoQueimaAtual = INICIO_RECUO;
         Serial.println("Rotina Queima: FASE 1 -> RECUO (X).");
+        
       } else {
         // Lógica de Pausa e Inspeção
       
         bool sinalPausa = (digitalRead(RPI_PIN_PAUSA) == LOW);
       
-        if (sinalPausa) {
-          // RASP MANDOU PARAR (sem anomalia)
-        
+        if (sinalPausa) { // RASP MANDOU PARAR (sem anomalia)
           pararTodosMotoresAtuadores();
 
           // 2. Lógica Anti-Spam: Só printa se passou 1 segundo (1000ms)
@@ -499,6 +571,7 @@ void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) {
   ultimoPacoteRecebido = millis();
 
   rssi = rssi;
+  if (size >= BUFFER_SIZE) size = BUFFER_SIZE - 1;
   rxSize = size;
   memcpy(rxpacket, payload, size);
   rxpacket[size] = '\0';
@@ -508,28 +581,27 @@ void OnRxDone(uint8_t *payload, uint16_t size, int16_t rssi, int8_t snr) {
   if (strcmp(rxpacket, "A") == 0) {
     // Ativa modo Semi-Automático
     modoAtual = SEMI_AUTOMATICO;
+    anomaliaDetectada = false;
     pararTodosMotoresAtuadores();  // Para tudo ao trocar de modo
     Serial.println("Modo: SEMI-AUTOMATICO");
   } else if (strcmp(rxpacket, "B") == 0) {
     // Ativa modo Manual
     modoAtual = MANUAL;
+    anomaliaDetectada = false;
     pararTodosMotoresAtuadores();  // Para tudo ao trocar de modo
     Serial.println("Modo: MANUAL");
   } else if (strcmp(rxpacket, "C") == 0) {
     emergency_stop = false;
+    anomaliaDetectada = false;
     pararTodosMotoresAtuadores();  // Libera emergência e para tudo
     Serial.println("EMERGENCIA LIBERADA");
   } else if (strcmp(rxpacket, "D") == 0) {
     emergency_stop = true;
 
-    analogWrite(ATUADOR_AVANCO, 255);
-    analogWrite(ATUADOR_RECUO, 0);
-    analogWrite(MOTOR_RECUO, 0);
-    analogWrite(MOTOR_AVANCO, 0);
-    delay(1000);
-    analogWrite(ATUADOR_AVANCO, 0);
-
+    recuarEmergencia = true;
+    pararTodosMotoresAtuadores(); // Para tudo instantaneamente sem travar a IRQ
   }
+
   // Só processa PWM se NÃO estiver em emergência E estiver em modo MANUAL
   else if (emergency_stop == false && modoAtual == MANUAL) {
     String rxString = String(rxpacket);  // Converte rxpacket para String

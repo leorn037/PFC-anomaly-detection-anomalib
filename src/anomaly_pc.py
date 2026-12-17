@@ -9,13 +9,17 @@ def connect_to_pi(config):
     return pi_connect(config["pi_ip"], config["pi_port"])
 
 def collect_images(config, sock, receive_path):
-    """Coleta e salva imagens da Raspberry Pi."""
+    """Coleta e salva imagens da ESP32-P4; aborta se não completar."""
     if not config["collect"]:
         print(f"{Colors.YELLOW}Coleta de Imagens Desabilitada.{Colors.RESET}")
         return
     ret = receive_all_images_and_save(config["img_n"], receive_path, sock)
-    if ret == 'DISCONNECTED':
-        raise ConnectionError("Conexão perdida durante coleta")
+    if ret == "DISCONNECTED":
+        raise ConnectionError("Conexão perdida durante sincronização da coleta")
+    if not ret:
+        raise RuntimeError(
+            f"Coleta incompleta ou interrompida em '{receive_path}' (esperado: {config['img_n']} imagens). Treinamento abortado."
+        )
 
 def setup_pipeline(config):
     """Configura datamodule e modelo."""
@@ -55,7 +59,7 @@ def train_and_evaluate(config, model, datamodule):
             )
 
             # Garante que é um objeto Path
-            exported_path = Path(exported_path) 
+            exported_path = Path(exported_path)
 
             print(f"Modelo exportado para: {exported_path}")
     
@@ -149,7 +153,6 @@ if __name__ == "__main__":
     from models import MODEL_CONFIGS, setup_datamodule, create_model, train_model, evaluate_model, get_latest_checkpoint
     from inference import serve_inference_to_pi
     from network import receive_all_images_and_save, send_model_to_pi, pi_connect, receive_and_process_data
-
 
     print(f"{Colors.BLUE}Bibliotecas importadas em {time.time()-init_time:.2f} segundos.{Colors.RESET}")
     import warnings

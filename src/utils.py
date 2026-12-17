@@ -15,7 +15,7 @@ class Colors:
 CONFIG = {
     # Rede
     "pi_port": 5008,           # Porta para a Raspberry
-    "pi_ip": "raspberrypi",   # IP da Raspberry Pi
+    "pi_ip": "192.168.4.1",   # IP da Raspberry Pi
 
     # Coleta de Imagens
     "collect" : True, # Coleta de Imagens pela Rasp para treinamento

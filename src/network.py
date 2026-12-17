@@ -1,7 +1,6 @@
 import socket
 import os
 import struct
-import pickle
 import cv2
 from pathlib import Path
 from utils import Colors
@@ -74,121 +73,637 @@ def pi_connect(pi_ip, pi_port):
 # Função para receber todas as imagens e salvar
 def receive_all_images_and_save(num_images: int, save_path: Path, sock: socket.socket):
     """
-    Recebe um número específico de imagens via TCP, decodifica e salva em um diretório.
-    
-    Args:
-        num_images (int): Número total de imagens a serem recebidas.
-        save_path (Path): O caminho para o diretório onde as imagens serão salvas.
-        pc_port (int): A porta TCP que o PC irá escutar.
+    Recebe frames por UDP, exibe todos os frames completos
+    e salva 1 a cada SAVE_INTERVAL_S.
+
+    O TCP continua sendo utilizado para controle:
+    P, ACK, C, H e Q.
+
+    Retorna:
+      número de imagens salvas;
+      "DISCONNECTED" em caso de falha de rede.
     """
+
+    import threading
+    import queue
+    import socket
+    import struct
+    import time
+    import math
+
+    SAVE_INTERVAL_S = 0.2
+
+    UDP_PORT = 5009
+    UDP_HEADER = struct.Struct("!2sIHHI")
+    UDP_MAGIC = b"JP"
+
+    # Deve corresponder aos parâmetros do firmware ESP32-P4.
+    UDP_DATAGRAM_MAX = 1200
+    UDP_PAYLOAD_SIZE = UDP_DATAGRAM_MAX - UDP_HEADER.size
+
+    FRAME_TIMEOUT_S = 1.0
+    MAX_PENDING_FRAMES = 20
+    MAX_IMAGE_SIZE = 500_000
+
     save_path.mkdir(parents=True, exist_ok=True)
-    
-    # --- ETAPA 1: Sincronização (Lógica da antiga 'send_command_and_wait_ack') ---
+
     if not sock:
-        print(f"[{Colors.RED}Erro{Colors.RESET}] Conexão de rede não estabelecida. Abortando coleta.")
-        return
-    
-    command = "P"
+        print(f"[{Colors.RED}Erro{Colors.RESET}] Conexão de rede não estabelecida.")
+        return "DISCONNECTED"
+
+    # ==================================================
+    # SOCKET UDP
+    # ==================================================
+
+    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+
+    try:
+        # Importante: abrir UDP antes do handshake P.
+        udp_sock.bind(("", UDP_PORT))
+        udp_sock.settimeout(0.05)
+
+        print(f"[UDP-PC] Escutando na porta {UDP_PORT}.")
+        print(f"[UDP-PC] Buffer de recepção configurado: 4 MB.")
+        print(f"[UDP-PC] Payload máximo por datagrama: {UDP_PAYLOAD_SIZE} bytes.")
+
+    except OSError as e:
+        udp_sock.close()
+        print(f"[{Colors.RED}UDP{Colors.RESET}] Falha ao abrir socket UDP: {e}")
+        return "DISCONNECTED"
+
+    # ==================================================
+    # HANDSHAKE TCP
+    # ==================================================
+
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+
+    command = b"P"
     ack_received = False
+
     while not ack_received:
         try:
-            print(f"[{Colors.CYAN}SYNC-PC{Colors.RESET}] Enviando comando '{command}' para a Pi...")
-            sock.sendall(command.encode('utf-8'))
-            
-            sock.settimeout(10.0) # Timeout para a resposta ACK
+            print(f"[{Colors.CYAN}SYNC-PC{Colors.RESET}] Enviando comando 'P' para a ESP...")
+
+            sock.sendall(command)
+            sock.settimeout(10.0)
+
             response = sock.recv(4).decode().strip()
-            
+
             if response == "ACK":
-                print(f"[{Colors.GREEN}SYNC{Colors.RESET}] Confirmação (ACK) recebida. Comando '{command}' concluído.")
+                print(f"[{Colors.GREEN}SYNC{Colors.RESET}] Confirmação ACK recebida.")
                 ack_received = True
             else:
-                print(f"[{Colors.YELLOW}SYNC{Colors.RESET}] Resposta inválida da Pi: {response}. ")
+                print(f"[{Colors.YELLOW}SYNC{Colors.RESET}] Resposta inválida: {response}")
                 time.sleep(3)
 
         except (ConnectionRefusedError, socket.timeout) as e:
-            print(f"[{Colors.RED}SYNC-PC{Colors.RESET}] Falha na conexão ao sincronizar 'P': {e}")
+            print(f"[{Colors.RED}SYNC-PC{Colors.RESET}] Falha ao sincronizar 'P': {e}")
+
         except Exception as e:
+            udp_sock.close()
             print(f"[{Colors.RED}SYNC-PC{Colors.RESET}] Erro inesperado: {e}")
             return "DISCONNECTED"
 
-    print(f"{Colors.GREEN}Recebendo {num_images} imagens...{Colors.RESET}")
-    print(f"{Colors.GREEN}Pressione '{Colors.CYAN}c{Colors.RESET}' para iniciar a coleta de {num_images} imagens.{Colors.RESET}")
+    print(f"{Colors.GREEN}Recebendo {num_images} imagens via UDP...{Colors.RESET}")
+    print(f"{Colors.GREEN}Pressione '{Colors.CYAN}c{Colors.RESET}' para iniciar a coleta.")
     print(f"{Colors.GREEN}Pressione '{Colors.CYAN}q{Colors.RESET}' para finalizar.{Colors.RESET}")
 
-    saving = False
-    img_count = 0
+    # ==================================================
+    # ESTADO COMPARTILHADO
+    # ==================================================
 
-    while True:
+    sock.settimeout(3.0)
+
+    send_lock = threading.Lock()
+    frame_lock = threading.Lock()
+
+    stop_evt = threading.Event()
+    saving_evt = threading.Event()
+    done_evt = threading.Event()
+
+    state = {
+        "latest_jpeg": None,
+        "latest_seq": 0,
+
+        "enqueued": 0,
+        "saved": 0,
+
+        "net_error": False,
+        "user_quit": False,
+
+        "next_save_t": 0.0,
+
+        # Estatísticas gerais UDP.
+        "udp_received": 0,
+        "udp_complete": 0,
+        "udp_invalid": 0,
+        "udp_duplicates": 0,
+
+        # Frames incompletos descartados.
+        "udp_timeout_frames": 0,
+        "udp_capacity_drops": 0,
+        "udp_invalid_frames": 0,
+
+        # Fragmentos dos frames incompletos.
+        "udp_incomplete_expected": 0,
+        "udp_incomplete_received": 0,
+        "udp_incomplete_missing": 0,
+
+        "udp_pending": 0
+    }
+
+    save_q = queue.Queue()
+
+    # Guarda os fragmentos de cada imagem.
+    pending_frames = {}
+
+    # ==================================================
+    # ENVIO DE COMANDOS TCP
+    # ==================================================
+
+    def send_byte(b: bytes):
+        with send_lock:
+            sock.sendall(b)
+
+    # ==================================================
+    # REGISTRO DE FRAMES INCOMPLETOS
+    # ==================================================
+
+    def register_incomplete_frame(frame, reason):
+        expected = frame["total"]
+        received = frame["received"]
+        missing = expected - received
+
+        state["udp_incomplete_expected"] += expected
+        state["udp_incomplete_received"] += received
+        state["udp_incomplete_missing"] += missing
+
+        if reason == "timeout":
+            state["udp_timeout_frames"] += 1
+
+        elif reason == "capacity":
+            state["udp_capacity_drops"] += 1
+
+        elif reason == "invalid":
+            state["udp_invalid_frames"] += 1
+
+    # ==================================================
+    # LIMPEZA DE FRAMES INCOMPLETOS
+    # ==================================================
+
+    def remove_expired_frames():
+        now = time.monotonic()
+
+        expired = [
+            frame_id
+            for frame_id, frame in pending_frames.items()
+            if now - frame["created"] > FRAME_TIMEOUT_S
+        ]
+
+        for frame_id in expired:
+            frame = pending_frames.pop(frame_id)
+            register_incomplete_frame(frame, "timeout")
+
+        state["udp_pending"] = len(pending_frames)
+
+    # ==================================================
+    # RECEPÇÃO E RECONSTRUÇÃO UDP
+    # ==================================================
+
+    def receiver_loop():
         try:
-            # Recebe o tamanho da mensagem
-            message_size_data = sock.recv(4)
-            if not message_size_data: 
-                print(f"[{Colors.YELLOW}Coleta-PC{Colors.RESET}] Stream encerrado pela Pi.")
-                break
-            message_size = struct.unpack("!I", message_size_data)[0]
+            while not stop_evt.is_set():
 
-            # Recebe os dados brutos da imagem
-            data = b''
-            sock.settimeout(2.0) # Evita travamento eterno se a rede piscar
-            try:
-                while len(data) < message_size:
-                    packet = sock.recv(message_size - len(data))
-                    if not packet: break
-                    data += packet
-            except socket.timeout:
-                print(f"[{Colors.YELLOW}REDE{Colors.RESET}] Timeout. Pacote perdido, pulando...")
-                sock.settimeout(None)
-                continue
-                
-            sock.settimeout(None) # Volta ao normal
-            
-            # Decodifica e salva a imagem
-            np_arr = np.frombuffer(data, dtype=np.uint8)
-            decoded_image = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                try:
+                    packet, address = udp_sock.recvfrom(2048)
 
-            if decoded_image is None: continue
-            
-            # Exibe a imagem
-            resized_image = cv2.resize(decoded_image, (decoded_image.shape[1] * 2, decoded_image.shape[0] * 2), interpolation=cv2.INTER_LINEAR)
-            cv2.imshow("Recepcao de Imagens", resized_image)
+                except socket.timeout:
+                    remove_expired_frames()
+                    continue
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord('c') and not saving:
-                # Envia o comando para a Pi começar a salvar
-                sock.sendall(b'C')
-                saving = True
-                print(f"[{Colors.GREEN}Coleta-PC{Colors.RESET}] Iniciando salvamento de {num_images} imagens.")
-            elif key == ord('q'):
-                print(f"{Colors.YELLOW}Saindo...{Colors.RESET}")
-                try: sock.sendall(b'Q')
-                except Exception: pass
-                break
-
-            # Lógica de salvamento, agora controlada pela flag `saving`
-            if saving and img_count < num_images:
-                filename = save_path / f"img_{img_count:04d}.jpg"
-                cv2.imwrite(str(filename), decoded_image)
-                img_count += 1
-                print(f"{Colors.GREEN}Salvo {img_count}/{num_images}{Colors.RESET}")
-
-                if img_count >= num_images:
-                    sock.sendall(b'Q') # Envia 'Q' para parar o salvamento na Pi
-                    print(f"{Colors.YELLOW}Coleta finalizada ({num_images} imagens salvas){Colors.RESET}")
-                    saving = False  # Para de salvar
+                except OSError:
+                    if not stop_evt.is_set():
+                        state["net_error"] = True
                     break
-        
-        except socket.timeout:
-            print(f"[{Colors.YELLOW}Timeout{Colors.RESET}] A Pi parou de enviar frames. Encerrando coleta.")
-            continue
-        except (ConnectionResetError, BrokenPipeError):
-            print(f"{Colors.RED}Conexão com a Raspberry Pi encerrada. Encerrando...{Colors.RESET}")
-            break
+
+                state["udp_received"] += 1
+
+                # --------------------------------------
+                # Verificação do tamanho do datagrama
+                # --------------------------------------
+
+                if len(packet) < UDP_HEADER.size or len(packet) > UDP_DATAGRAM_MAX:
+                    state["udp_invalid"] += 1
+                    continue
+
+                # --------------------------------------
+                # Verificação do cabeçalho
+                # --------------------------------------
+
+                magic, frame_id, frag_idx, frag_count, total_len = UDP_HEADER.unpack_from(packet)
+
+                if magic != UDP_MAGIC:
+                    state["udp_invalid"] += 1
+                    continue
+
+                if frag_count == 0 or frag_idx >= frag_count or total_len == 0 or total_len > MAX_IMAGE_SIZE:
+                    state["udp_invalid"] += 1
+                    continue
+
+                # --------------------------------------
+                # Validação da estrutura dos fragmentos
+                # --------------------------------------
+
+                expected_frag_count = math.ceil(total_len / UDP_PAYLOAD_SIZE)
+
+                if frag_count != expected_frag_count:
+                    state["udp_invalid"] += 1
+                    continue
+
+                fragment = packet[UDP_HEADER.size:]
+
+                expected_fragment_size = min(
+                    UDP_PAYLOAD_SIZE,
+                    total_len - frag_idx * UDP_PAYLOAD_SIZE
+                )
+
+                if len(fragment) != expected_fragment_size:
+                    state["udp_invalid"] += 1
+                    continue
+
+                # --------------------------------------
+                # Criação da estrutura do frame
+                # --------------------------------------
+
+                if frame_id not in pending_frames:
+
+                    # Evita acumular imagens antigas.
+                    if len(pending_frames) >= MAX_PENDING_FRAMES:
+                        oldest_id = min(
+                            pending_frames,
+                            key=lambda k: pending_frames[k]["created"]
+                        )
+
+                        oldest_frame = pending_frames.pop(oldest_id)
+                        register_incomplete_frame(oldest_frame, "capacity")
+
+                    pending_frames[frame_id] = {
+                        "total": frag_count,
+                        "size": total_len,
+                        "parts": [None] * frag_count,
+                        "received": 0,
+                        "created": time.monotonic()
+                    }
+
+                frame = pending_frames[frame_id]
+
+                # --------------------------------------
+                # Consistência dos metadados
+                # --------------------------------------
+
+                if frame["total"] != frag_count or frame["size"] != total_len:
+                    pending_frames.pop(frame_id)
+                    register_incomplete_frame(frame, "invalid")
+                    state["udp_invalid"] += 1
+                    state["udp_pending"] = len(pending_frames)
+                    continue
+
+                # --------------------------------------
+                # Ignora fragmentos duplicados
+                # --------------------------------------
+
+                if frame["parts"][frag_idx] is not None:
+                    state["udp_duplicates"] += 1
+                    remove_expired_frames()
+                    continue
+
+                frame["parts"][frag_idx] = fragment
+                frame["received"] += 1
+
+                # --------------------------------------
+                # Aguarda todos os fragmentos
+                # --------------------------------------
+
+                if frame["received"] < frame["total"]:
+                    remove_expired_frames()
+                    continue
+
+                # Reconstrói o JPEG.
+                jpeg = b"".join(frame["parts"])
+
+                pending_frames.pop(frame_id)
+
+                state["udp_pending"] = len(pending_frames)
+
+                if len(jpeg) != total_len:
+                    state["udp_invalid"] += 1
+                    continue
+
+                # --------------------------------------
+                # Atualiza imagem mais recente
+                # --------------------------------------
+
+                with frame_lock:
+                    state["latest_jpeg"] = jpeg
+                    state["latest_seq"] += 1
+
+                state["udp_complete"] += 1
+
+                # --------------------------------------
+                # Enfileira imagens para salvamento
+                # --------------------------------------
+
+                if saving_evt.is_set() and state["enqueued"] < num_images:
+                    now = time.monotonic()
+
+                    if now >= state["next_save_t"]:
+                        save_q.put(jpeg)
+                        state["enqueued"] += 1
+
+                        if now - state["next_save_t"] > SAVE_INTERVAL_S:
+                            state["next_save_t"] = now + SAVE_INTERVAL_S
+                        else:
+                            state["next_save_t"] += SAVE_INTERVAL_S
+
+                remove_expired_frames()
+
         except Exception as e:
-            print(f"{Colors.RED}Erro inesperado: {e}{Colors.RESET}")
-            break
-    
-    print(f"{Colors.GREEN}Todas as imagens foram recebidas e salvas em {save_path}!{Colors.RESET}")
-    cv2.destroyAllWindows()
+            if not stop_evt.is_set():
+                print(f"{Colors.RED}[UDP-RECV] Erro na recepção: {e}{Colors.RESET}")
+                state["net_error"] = True
+
+        finally:
+            if not stop_evt.is_set():
+                stop_evt.set()
+
+    # ==================================================
+    # HEARTBEAT TCP
+    # ==================================================
+
+    def heartbeat_loop():
+        while not stop_evt.is_set():
+            try:
+                send_byte(b"H")
+
+            except Exception as e:
+                if not stop_evt.is_set():
+                    print(f"{Colors.RED}[HEARTBEAT] Erro: {e}{Colors.RESET}")
+                    state["net_error"] = True
+
+                stop_evt.set()
+                break
+
+            stop_evt.wait(0.1)
+
+    # ==================================================
+    # SALVAMENTO DAS IMAGENS
+    # ==================================================
+
+    def saver_loop():
+        while True:
+            data = save_q.get()
+
+            if data is None:
+                save_q.task_done()
+                break
+
+            try:
+                img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+                if img is not None:
+                    img = cv2.resize(img, (640, 640), interpolation=cv2.INTER_AREA)
+
+                    filename = save_path / f"img_{state['saved']:04d}.jpg"
+
+                    cv2.imwrite(str(filename), img)
+
+                    state["saved"] += 1
+
+                    print(f"{Colors.GREEN}Salvo {state['saved']}/{num_images}{Colors.RESET}")
+
+                    if state["saved"] >= num_images:
+                        done_evt.set()
+
+                else:
+                    print(f"{Colors.YELLOW}Frame recebido, mas JPEG inválido.{Colors.RESET}")
+
+            except Exception as e:
+                print(f"{Colors.RED}Erro ao salvar: {e}{Colors.RESET}")
+
+            finally:
+                save_q.task_done()
+
+    # ==================================================
+    # INICIALIZAÇÃO DAS THREADS
+    # ==================================================
+
+    t_rx = threading.Thread(target=receiver_loop, name="udp_rx", daemon=True)
+    t_hb = threading.Thread(target=heartbeat_loop, name="tcp_hb", daemon=True)
+    t_sv = threading.Thread(target=saver_loop, name="saver", daemon=True)
+
+    t_rx.start()
+    t_hb.start()
+    t_sv.start()
+
+    # ==================================================
+    # LOOP PRINCIPAL: EXIBIÇÃO + TECLADO
+    # ==================================================
+
+    last_seq = 0
+    saving_started = False
+
+    last_stats = time.monotonic()
+
+    try:
+        while not stop_evt.is_set():
+
+            with frame_lock:
+                seq = state["latest_seq"]
+                jpeg = state["latest_jpeg"]
+
+            if seq != last_seq and jpeg is not None:
+                last_seq = seq
+
+                img = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+
+                if img is not None:
+                    img = cv2.resize(img, (640, 640), interpolation=cv2.INTER_AREA)
+                    cv2.imshow("Recepcao de Imagens - UDP", img)
+
+            key = cv2.waitKey(5) & 0xFF
+
+            # --------------------------------------
+            # Início da coleta
+            # --------------------------------------
+
+            if key == ord("c") and not saving_started:
+                try:
+                    send_byte(b"C")
+
+                except Exception as e:
+                    print(f"{Colors.RED}Falha ao iniciar coleta: {e}{Colors.RESET}")
+                    state["net_error"] = True
+                    break
+
+                saving_started = True
+                state["next_save_t"] = 0.0
+                saving_evt.set()
+
+                print(
+                    f"{Colors.GREEN}[Coleta-PC] Iniciando salvamento de "
+                    f"{num_images} imagens (1 a cada {int(SAVE_INTERVAL_S * 1000)} ms)."
+                    f"{Colors.RESET}"
+                )
+
+            # --------------------------------------
+            # Encerramento manual
+            # --------------------------------------
+
+            elif key == ord("q"):
+                print(f"{Colors.YELLOW}Saindo...{Colors.RESET}")
+                state["user_quit"] = True
+                break
+
+            # --------------------------------------
+            # Estatísticas UDP
+            # --------------------------------------
+
+            now = time.monotonic()
+
+            if now - last_stats >= 2.0:
+                expected = state["udp_incomplete_expected"]
+                received = state["udp_incomplete_received"]
+                missing = state["udp_incomplete_missing"]
+
+                loss_pct = (missing / expected * 100) if expected else 0.0
+
+                incomplete_frames = (
+                    state["udp_timeout_frames"]
+                    + state["udp_capacity_drops"]
+                    + state["udp_invalid_frames"]
+                )
+
+                avg_received = (
+                    received / incomplete_frames
+                    if incomplete_frames else 0.0
+                )
+
+                print(
+                    f"[UDP-PC] Datagramas: {state['udp_received']} | "
+                    f"Completos: {state['udp_complete']} | "
+                    f"Timeout: {state['udp_timeout_frames']} | "
+                    f"Limite: {state['udp_capacity_drops']} | "
+                    f"Inválidos: {state['udp_invalid']} | "
+                    f"Pendentes: {state['udp_pending']}"
+                )
+
+                print(
+                    f"[UDP-ANALISE] Fragmentos esperados: {expected} | "
+                    f"Recebidos: {received} | "
+                    f"Ausentes: {missing} | "
+                    f"Perda estimada: {loss_pct:.2f}% | "
+                    f"Média recebida/frame incompleto: {avg_received:.1f}"
+                )
+
+                print(
+                    f"[UDP-ANALISE] Duplicados: {state['udp_duplicates']} | "
+                    f"Frames incompletos: {incomplete_frames} | "
+                    f"Frames descartados por inconsistência: {state['udp_invalid_frames']}"
+                )
+
+                last_stats = now
+
+            # --------------------------------------
+            # Coleta concluída
+            # --------------------------------------
+
+            if done_evt.is_set():
+                print(f"{Colors.YELLOW}Coleta finalizada ({num_images} imagens salvas).{Colors.RESET}")
+                break
+
+    finally:
+        saving_evt.clear()
+
+        # Encerra coleta pelo TCP.
+        try:
+            send_byte(b"Q")
+        except Exception:
+            pass
+
+        stop_evt.set()
+
+        # Desbloqueia a recepção UDP.
+        try:
+            udp_sock.close()
+        except OSError:
+            pass
+
+        # Espera o salvamento terminar.
+        save_q.put(None)
+
+        t_sv.join(timeout=30)
+        t_rx.join(timeout=2)
+        t_hb.join(timeout=1)
+
+        cv2.destroyAllWindows()
+
+    # ==================================================
+    # RESULTADO
+    # ==================================================
+
+    saved = state["saved"]
+
+    print(f"{Colors.GREEN}{saved} imagens salvas em {save_path}.{Colors.RESET}")
+
+    print(
+        f"[UDP-RESUMO] Datagramas recebidos: {state['udp_received']} | "
+        f"Frames completos: {state['udp_complete']}"
+    )
+
+    print(
+        f"[UDP-RESUMO] Expirados: {state['udp_timeout_frames']} | "
+        f"Descartados por limite: {state['udp_capacity_drops']} | "
+        f"Descartados por inconsistência: {state['udp_invalid_frames']}"
+    )
+
+    print(
+        f"[UDP-RESUMO] Inválidos: {state['udp_invalid']} | "
+        f"Duplicados: {state['udp_duplicates']} | "
+        f"Pendentes: {state['udp_pending']}"
+    )
+
+    expected = state["udp_incomplete_expected"]
+    received = state["udp_incomplete_received"]
+    missing = state["udp_incomplete_missing"]
+
+    loss_pct = (missing / expected * 100) if expected else 0.0
+
+    print(
+        f"[UDP-RESUMO] Fragmentos esperados: {expected} | "
+        f"Recebidos: {received} | "
+        f"Ausentes: {missing} | "
+        f"Perda estimada nos frames incompletos: {loss_pct:.2f}%"
+    )
+
+    if state["net_error"]:
+        print(f"{Colors.RED}Coleta interrompida por falha de rede ({saved} imagens salvas).{Colors.RESET}")
+        return "DISCONNECTED"
+
+    if saved == 0:
+        print(f"{Colors.RED}Nenhuma imagem foi coletada.{Colors.RESET}")
+        return 0
+
+    if saved < num_images:
+        print(
+            f"{Colors.YELLOW}Coleta parcial: {saved}/{num_images}. "
+            f"Seguindo com o que foi salvo.{Colors.RESET}"
+        )
+
+    return saved
+
 
 # Função para enviar o modelo
 def send_model_to_pi(openvino_dir: Path, sock: socket.socket):
@@ -401,7 +916,7 @@ def live_inference_rasp_to_pc(picam2, conn, image_size, anomaly_output = None, m
                         time.sleep(0.2)       # <--- ADICIONE ESTE PEQUENO SLEEP (Dá tempo hábil para a ESP ler)
                         anomaly_output.off()  # Desliga
                         print(f"[{Colors.RED}GPIO{Colors.RESET}] Sinal HIGH (ANOMALIA) enviado para o pino GPIO {anomaly_output.pin.number}.")
-                        
+
                     else:
                         print(f"[{Colors.YELLOW}GPIO{Colors.RESET}] Aviso: Sinal não enviado (Inicialização do pino falhou).")
                 elif response_bytes == b'N':

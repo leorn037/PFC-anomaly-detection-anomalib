@@ -5,7 +5,6 @@ from pathlib import Path
 from datetime import datetime
 from utils import Colors
 from network import send_tcp_frame
-from cabo_tracker import CaboTracker
 
 try:
     from picamera2 import Picamera2
@@ -147,7 +146,6 @@ def collect_and_split_dataset(
     
     try:
         if hasattr(camera, 'start'): camera.start()
-        tracker = CaboTracker(crop_output_size=new_size)
 
         while True:
             # Captura a imagem da câmera
@@ -155,8 +153,6 @@ def collect_and_split_dataset(
             if frame_bgr is None:
                 print("Erro: Não foi possível ler o frame.")
                 break
-            
-            frame_bgr = tracker.track(frame_bgr)
 
             current_time = time.time()
 

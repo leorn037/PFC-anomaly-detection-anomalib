@@ -77,8 +77,6 @@ def setup_datamodule(config): # Recebe um objeto de configuração e retorna o F
     
     from anomalib.data import Folder
     from anomalib.data.utils import TestSplitMode, ValSplitMode
-    image_size = config["image_size"] # Defina o tamanho da imagem para redimensionamento
-
     datamodule = Folder(
         name=config["folder_name"],
         root=None,

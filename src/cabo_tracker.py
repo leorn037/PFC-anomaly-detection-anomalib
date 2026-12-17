@@ -97,8 +97,7 @@ class CaboTracker:
         self.left_candidates = []   # Bordas esquerdas do cabo
         self.right_candidates = [] 
         if lines is not None:
-            for line in lines:
-                x1, y1, x2, y2 = line[0]
+            for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
                 # FILTRA só VERTICAIS (|Δy| > 5×|Δx|)
                 if abs(y2-y1) > 5 * abs(x2-x1) and abs(x2-x1) < 30:  # Largura cabo
                     center_x = int((x1+x2)//2)
